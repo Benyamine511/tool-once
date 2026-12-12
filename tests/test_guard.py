@@ -285,18 +285,20 @@ def test_cached_exception_subclass_round_trips_through_sqlite(tmp_path: Path) ->
     path = tmp_path / "e.db"
     calls = Counter()
 
-    def make() -> Any:
-        @idempotent_tool(SQLiteStore(path), name="pay", cache_exceptions=(ValueError,))
+    def make(store: SQLiteStore) -> Any:
+        @idempotent_tool(store, name="pay", cache_exceptions=(ValueError,))
         def pay(amount: int) -> str:
             calls.bump()
             raise Declined("insufficient funds")
 
         return pay
 
-    with pytest.raises(Declined):
-        make()(5)
-    with pytest.raises(Declined, match="insufficient funds"):
-        make()(5)
+    # Two separate stores on the same file, like two processes: both must be closed.
+    with SQLiteStore(path) as first, SQLiteStore(path) as second:
+        with pytest.raises(Declined):
+            make(first)(5)
+        with pytest.raises(Declined, match="insufficient funds"):
+            make(second)(5)
     assert calls.n == 1
 
 

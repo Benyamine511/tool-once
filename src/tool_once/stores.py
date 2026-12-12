@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import enum
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -397,6 +399,11 @@ class SQLiteStore:
         self._conns: list[sqlite3.Connection] = []
         self._conns_lock = threading.Lock()
         self._closed = False
+        # Safety net: close connections still open when the store is garbage collected,
+        # so a forgotten close() does not leak file handles (ResourceWarning on 3.13+).
+        self._finalizer = weakref.finalize(
+            self, SQLiteStore._close_all, self._conns, self._conns_lock
+        )
         try:
             con = self._conn()
             self._retry_locked(lambda: con.execute(_SCHEMA))
@@ -445,12 +452,24 @@ class SQLiteStore:
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             delay = min(delay * 2, 0.1)
 
+    @staticmethod
+    def _close_all(conns: list[sqlite3.Connection], lock: threading.Lock) -> None:
+        # Also used as a weakref.finalize callback: it must not reference the store,
+        # and must stay silent when the interpreter is shutting down.
+        try:
+            with lock:
+                for con in conns:
+                    # pragma: no cover - errors only happen during interpreter shutdown
+                    with contextlib.suppress(Exception):
+                        con.close()
+                conns.clear()
+        except Exception:  # pragma: no cover - interpreter shutdown
+            pass
+
     def close(self) -> None:
-        with self._conns_lock:
-            for con in self._conns:
-                con.close()
-            self._conns.clear()
-            self._closed = True
+        """Close every connection opened by this store (idempotent)."""
+        self._closed = True
+        self._finalizer()
 
     def __enter__(self) -> SQLiteStore:
         return self

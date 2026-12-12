@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import gc
 import multiprocessing as mp
 import sqlite3
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -283,3 +285,29 @@ def test_sqlite_cross_process_single_owner(tmp_path: Path) -> None:
     for p in procs:
         p.join(timeout=60)
     assert sorted(results) == [False, False, False, True]
+
+
+def test_unclosed_sqlite_store_is_closed_by_garbage_collection(tmp_path: Path) -> None:
+    path = tmp_path / "gc.db"
+
+    def leak() -> None:
+        store = SQLiteStore(path)
+        store.acquire("x", tool_name="t", session_id="s")
+        # no close(): the finalizer must close the connection when `store` is collected
+
+    leak()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        gc.collect()
+    assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []
+    # the file is still usable afterwards
+    with SQLiteStore(path) as store:
+        assert not store.acquire("x", tool_name="t", session_id="s")[1]
+
+
+def test_sqlite_store_close_is_idempotent(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "idem.db")
+    store.close()
+    store.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        store.acquire("x", tool_name="t", session_id="s")
