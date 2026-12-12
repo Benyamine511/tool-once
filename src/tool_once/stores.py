@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import json
@@ -101,13 +102,72 @@ def _new_token() -> str:
 
 
 def _dumps_result(result: Any) -> str:
+    # ensure_ascii=True: lone surrogates and control characters round-trip losslessly
+    # through SQLite TEXT and UTF-8 files; dict order is preserved (no sort_keys).
     try:
-        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+        return json.dumps(result, ensure_ascii=True)
     except (TypeError, ValueError) as exc:
         raise TypeError(
             f"tool-once: tool result of type {type(result).__qualname__!r} is not JSON "
             f"serializable; persistent stores need JSON results ({exc})"
         ) from None
+
+
+_IMMUTABLE = (str, int, float, bool, bytes, type(None))
+
+
+def _detach(value: Any) -> Any:
+    """Deep copy of a cached result so callers can never mutate the cache.
+
+    Falls back to the original reference for objects that cannot be deep-copied
+    (locks, sockets, ...): those are the caller's responsibility.
+    """
+    if isinstance(value, _IMMUTABLE):
+        return value
+    try:
+        return _json_copy(value, 0)
+    except _NotPlainJSON:
+        pass
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
+class _NotPlainJSON(Exception):
+    pass
+
+
+def _json_copy(value: Any, depth: int) -> Any:
+    # Fast path for the common case (plain JSON-like results): ~10x cheaper than
+    # copy.deepcopy. Anything else, or deep / cyclic data, goes to copy.deepcopy.
+    if depth > 64:
+        raise _NotPlainJSON
+    cls = type(value)
+    if cls in _IMMUTABLE:
+        return value
+    if cls is dict:
+        return {k: _json_copy(v, depth + 1) for k, v in value.items()}
+    if cls is list:
+        return [_json_copy(v, depth + 1) for v in value]
+    if cls is tuple:
+        return tuple(_json_copy(v, depth + 1) for v in value)
+    raise _NotPlainJSON
+
+
+def _detach_record(rec: ToolCallRecord) -> ToolCallRecord:
+    if isinstance(rec.result, _IMMUTABLE):
+        return rec
+    return dataclasses.replace(rec, result=_detach(rec.result))
+
+
+def _db_text(value: str) -> str:
+    """Text SQLite can store: lone surrogates are backslash-escaped (keys stay exact)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    return value
 
 
 def _check_ttl(name: str, value: float) -> None:
@@ -167,13 +227,18 @@ class MemoryStore:
         )
 
     def _evict(self) -> None:
-        if len(self._data) <= self.max_entries:
+        excess = len(self._data) - self.max_entries
+        if excess <= 0:
             return
-        for k in list(self._data):
-            if len(self._data) <= self.max_entries:
-                break
-            if self._data[k].status is not RecordStatus.IN_PROGRESS:
-                del self._data[k]
+        # Oldest first; stop as soon as enough victims are found (O(excess), not O(n)).
+        victims: list[str] = []
+        for k, rec in self._data.items():
+            if rec.status is not RecordStatus.IN_PROGRESS:
+                victims.append(k)
+                if len(victims) >= excess:
+                    break
+        for k in victims:
+            del self._data[k]
 
     def acquire(self, key: str, *, tool_name: str, session_id: str) -> tuple[ToolCallRecord, bool]:
         with self._lock:
@@ -198,7 +263,7 @@ class MemoryStore:
                 return rec, False
             rec = dataclasses.replace(rec, hits=rec.hits + 1)
             self._data[key] = rec
-            return rec, False
+            return _detach_record(rec), False
 
     def _finish(self, key: str, token: str, **changes: Any) -> bool:
         with self._cond:
@@ -218,7 +283,7 @@ class MemoryStore:
             key,
             token,
             status=RecordStatus.COMPLETED,
-            result=result,
+            result=_detach(result),
             updated_at=now,
             expires_at=self._expiry(ttl, now),
         )
@@ -245,15 +310,18 @@ class MemoryStore:
 
     def get(self, key: str) -> ToolCallRecord | None:
         with self._lock:
-            return self._live(key, self._clock())
+            rec = self._live(key, self._clock())
+            return None if rec is None else _detach_record(rec)
 
     def wait(self, key: str, timeout: float) -> ToolCallRecord | None:
         deadline = time.monotonic() + max(0.0, timeout)
         with self._cond:
             while True:
                 rec = self._live(key, self._clock())
-                if rec is None or rec.status is not RecordStatus.IN_PROGRESS:
-                    return rec
+                if rec is None:
+                    return None
+                if rec.status is not RecordStatus.IN_PROGRESS:
+                    return _detach_record(rec)
                 if self._stale(rec, self._clock()):
                     return rec
                 remaining = deadline - time.monotonic()
@@ -293,6 +361,12 @@ CREATE TABLE IF NOT EXISTS tool_once_records (
 )
 """
 
+
+def _is_locked(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
+
+
 _COLUMNS = (
     "key, tool_name, session_id, status, token, result, error, "
     "created_at, updated_at, expires_at, hits"
@@ -323,8 +397,16 @@ class SQLiteStore:
         self._conns: list[sqlite3.Connection] = []
         self._conns_lock = threading.Lock()
         self._closed = False
-        con = self._conn()
-        con.execute(_SCHEMA)
+        try:
+            con = self._conn()
+            self._retry_locked(lambda: con.execute(_SCHEMA))
+        except sqlite3.DatabaseError as exc:
+            self.close()
+            if _is_locked(exc):
+                raise
+            raise sqlite3.DatabaseError(
+                f"tool-once: {self.path!r} is not a usable SQLite database ({exc})"
+            ) from exc
 
     def _conn(self) -> sqlite3.Connection:
         if self._closed:
@@ -337,12 +419,31 @@ class SQLiteStore:
                 isolation_level=None,
                 check_same_thread=False,
             )
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA synchronous=NORMAL")
+            try:
+                # Several processes opening a fresh file at once race on the switch to
+                # WAL, and SQLite reports that race as SQLITE_BUSY without calling the
+                # busy handler: retry it ourselves within busy_timeout.
+                self._retry_locked(lambda: con.execute("PRAGMA journal_mode=WAL"))
+                con.execute("PRAGMA synchronous=NORMAL")
+            except BaseException:
+                con.close()
+                raise
             self._local.con = con
             with self._conns_lock:
                 self._conns.append(con)
         return con
+
+    def _retry_locked(self, op: Callable[[], Any]) -> Any:
+        deadline = time.monotonic() + self._busy_timeout
+        delay = 0.005
+        while True:
+            try:
+                return op()
+            except sqlite3.OperationalError as exc:
+                if not _is_locked(exc) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2, 0.1)
 
     def close(self) -> None:
         with self._conns_lock:
@@ -402,7 +503,15 @@ class SQLiteStore:
                 con.execute(
                     f"INSERT OR REPLACE INTO tool_once_records ({_COLUMNS}) "
                     "VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, 0)",
-                    (key, tool_name, session_id, RecordStatus.IN_PROGRESS.value, token, now, now),
+                    (
+                        key,
+                        _db_text(tool_name),
+                        _db_text(session_id),
+                        RecordStatus.IN_PROGRESS.value,
+                        token,
+                        now,
+                        now,
+                    ),
                 )
                 con.execute("COMMIT")
                 rec = ToolCallRecord(
@@ -444,7 +553,7 @@ class SQLiteStore:
         )
 
     def fail(self, key: str, token: str, error: CachedError, *, ttl: float | None = None) -> bool:
-        payload = json.dumps(error.to_json(), ensure_ascii=False, default=repr)
+        payload = json.dumps(error.to_json(), ensure_ascii=True, default=repr)
         now = self._clock()
         return self._finish(
             key,
@@ -518,11 +627,46 @@ class CassetteStore:
         self._entries: dict[str, dict[str, Any]] = {}
         self._hits: dict[str, int] = {}
         if mode == "replay":
+            self._entries = self._load()
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        def invalid(reason: str) -> ValueError:
+            return ValueError(f"tool-once: invalid cassette {str(self.path)!r}: {reason}")
+
+        try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if data.get("version") != CASSETTE_VERSION:
-                raise ValueError(f"unsupported cassette version: {data.get('version')!r}")
-            for entry in data["entries"]:
-                self._entries[str(entry["key"])] = entry
+        except UnicodeDecodeError as exc:
+            raise invalid(f"not UTF-8 text ({exc.reason})") from None
+        except json.JSONDecodeError as exc:
+            raise invalid(f"not JSON ({exc.msg} at line {exc.lineno})") from None
+        if not isinstance(data, dict):
+            raise invalid("top level must be a JSON object")
+        if data.get("version") != CASSETTE_VERSION:
+            raise invalid(f"unsupported version {data.get('version')!r}")
+        raw = data.get("entries")
+        if not isinstance(raw, list):
+            raise invalid("'entries' must be a list")
+        entries: dict[str, dict[str, Any]] = {}
+        statuses = {RecordStatus.COMPLETED.value, RecordStatus.FAILED.value}
+        for i, entry in enumerate(raw):
+            if not isinstance(entry, dict):
+                raise invalid(f"entry #{i} is not an object")
+            for field in ("key", "tool_name", "session_id", "status"):
+                if not isinstance(entry.get(field), str):
+                    raise invalid(f"entry #{i} has no valid {field!r}")
+            if entry["status"] not in statuses:
+                raise invalid(f"entry #{i} has an unknown status")
+            if entry["status"] == RecordStatus.FAILED.value:
+                error = entry.get("error")
+                if not (
+                    isinstance(error, dict)
+                    and isinstance(error.get("exc_type"), str)
+                    and isinstance(error.get("message"), str)
+                    and isinstance(error.get("args", []), list)
+                ):
+                    raise invalid(f"entry #{i} is a failure without a valid 'error'")
+            entries[entry["key"]] = entry
+        return entries
 
     # -- replay helpers -----------------------------------------------------
     def _record_from_entry(self, entry: dict[str, Any], hits: int) -> ToolCallRecord:
@@ -532,7 +676,7 @@ class CassetteStore:
             tool_name=str(entry["tool_name"]),
             session_id=str(entry["session_id"]),
             status=RecordStatus(entry["status"]),
-            result=entry.get("result"),
+            result=_detach(entry.get("result")),
             error=CachedError.from_json(error) if error is not None else None,
             hits=hits,
         )
@@ -544,7 +688,9 @@ class CassetteStore:
 
     def _save(self) -> None:
         data = {"version": CASSETTE_VERSION, "entries": list(self._entries.values())}
-        text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        # No sort_keys: replayed results keep the dict order the tool returned.
+        # ensure_ascii: lone surrogates survive the UTF-8 file round trip.
+        text = json.dumps(data, ensure_ascii=True, indent=2) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".cassette-", dir=self.path.parent)
         try:
@@ -597,7 +743,7 @@ class CassetteStore:
         rec = self._memory.get(key)
         if rec is None or rec.token != token:
             return False
-        err = json.loads(json.dumps(error.to_json(), ensure_ascii=False, default=repr))
+        err = json.loads(json.dumps(error.to_json(), ensure_ascii=True, default=repr))
         self._store_entry(key, RecordStatus.FAILED, result=None, error=err)
         return self._memory.fail(key, token, error, ttl=ttl)
 

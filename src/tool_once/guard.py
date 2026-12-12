@@ -79,14 +79,18 @@ class _Counters:
             return ToolStats(**self._values)
 
 
-_current: contextvars.ContextVar[IdempotencySession | None] = contextvars.ContextVar(
-    "tool_once_session", default=None
+# Immutable stack of active sessions per context. A tuple (not contextvars tokens kept on
+# the session object) lets one session object be entered concurrently by many threads /
+# asyncio tasks: each context only ever sees and pops its own stack.
+_stack: contextvars.ContextVar[tuple[IdempotencySession, ...]] = contextvars.ContextVar(
+    "tool_once_sessions", default=()
 )
 
 
 def current_session() -> IdempotencySession | None:
     """The session active in the current context (thread / asyncio task), if any."""
-    return _current.get()
+    stack = _stack.get()
+    return stack[-1] if stack else None
 
 
 class IdempotencySession:
@@ -115,17 +119,22 @@ class IdempotencySession:
         self.max_duplicates = max_duplicates
         self.wait_timeout = wait_timeout
         self._counters = _Counters()
-        self._tokens: list[contextvars.Token[IdempotencySession | None]] = []
 
     def stats(self) -> ToolStats:
         return self._counters.snapshot()
 
     def __enter__(self) -> IdempotencySession:
-        self._tokens.append(_current.set(self))
+        _stack.set((*_stack.get(), self))
         return self
 
     def __exit__(self, *exc: object) -> None:
-        _current.reset(self._tokens.pop())
+        stack = _stack.get()
+        if not stack or stack[-1] is not self:
+            raise RuntimeError(
+                f"{self!r} exited out of order: sessions must be exited in reverse "
+                "order of entering, in the same thread / task"
+            )
+        _stack.set(stack[:-1])
 
     async def __aenter__(self) -> IdempotencySession:
         return self.__enter__()
@@ -181,6 +190,14 @@ def _type_path(cls: type[Any]) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+def _lazy_kind(result: Any) -> str | None:
+    if inspect.isawaitable(result):
+        return "an awaitable"
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        return "a generator"
+    return None
+
+
 _JSON_SCALARS = (str, int, float, bool, type(None))
 
 
@@ -233,6 +250,11 @@ class IdempotencyGuard(Generic[P, R]):
             self._signature: inspect.Signature | None = inspect.signature(func)
         except (TypeError, ValueError):
             self._signature = None
+        self._var_keyword: str | None = None
+        if self._signature is not None:
+            for param in self._signature.parameters.values():
+                if param.kind is inspect.Parameter.VAR_KEYWORD:
+                    self._var_keyword = param.name
         self._own_store: IdempotencyStore | None = None
         self._own_store_lock = threading.Lock()
         self._counters = _Counters()
@@ -245,7 +267,7 @@ class IdempotencyGuard(Generic[P, R]):
             return self._own_store
 
     def _context(self) -> _Ctx:
-        session = self.session if self.session is not None else _current.get()
+        session = self.session if self.session is not None else current_session()
         if self.store is not None:
             store = self.store
         elif session is not None:
@@ -275,9 +297,12 @@ class IdempotencyGuard(Generic[P, R]):
         if self._signature is not None:
             bound = self._signature.bind(*args, **kwargs)
             bound.apply_defaults()
-            return compute_key(
-                session_id, self.name, (), dict(bound.arguments), ignore_args=self.ignore_args
-            )
+            arguments = dict(bound.arguments)
+            if self._var_keyword is not None:
+                # Flatten **kwargs so f(x, **kw) and f(x, y=...) key alike and
+                # ignore_args reaches names passed through **kwargs.
+                arguments.update(arguments.pop(self._var_keyword, {}))
+            return compute_key(session_id, self.name, (), arguments, ignore_args=self.ignore_args)
         return compute_key(session_id, self.name, args, kwargs, ignore_args=self.ignore_args)
 
     def key_for(self, *args: P.args, **kwargs: P.kwargs) -> str:
@@ -317,7 +342,13 @@ class IdempotencyGuard(Generic[P, R]):
         return rec.result
 
     def _on_error(self, exc: BaseException, ctx: _Ctx, key: str, token: str) -> None:
-        if self.cache_exceptions and isinstance(exc, self.cache_exceptions):
+        # Control-flow exceptions (CancelledError, KeyboardInterrupt, SystemExit,
+        # GeneratorExit) are never cached: they say nothing about the tool call itself.
+        if (
+            self.cache_exceptions
+            and isinstance(exc, Exception)
+            and isinstance(exc, self.cache_exceptions)
+        ):
             ctx.store.fail(key, token, _snapshot_exception(exc), ttl=ctx.ttl)
         else:
             ctx.store.release(key, token)
@@ -349,6 +380,19 @@ class IdempotencyGuard(Generic[P, R]):
                 except BaseException as exc:
                     self._on_error(exc, ctx, key, rec.token)
                     raise
+                lazy = _lazy_kind(result)
+                if lazy is not None:
+                    # Recording a lazy object as "completed" would claim a side effect
+                    # that has not run yet, and replay an exhausted object later.
+                    ctx.store.release(key, rec.token)
+                    close = getattr(result, "close", None)
+                    if callable(close):
+                        close()
+                    raise TypeError(
+                        f"tool-once: {self.name} returned {lazy} from a sync call; "
+                        "decorate an 'async def' (or use 'await guard.acall(...)') and "
+                        "return a concrete value"
+                    )
                 self._on_success(result, ctx, key, rec.token)
                 return result
             if rec.status is not RecordStatus.IN_PROGRESS:

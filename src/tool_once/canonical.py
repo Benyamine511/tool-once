@@ -66,31 +66,78 @@ def _float(value: float) -> Any:
     return value
 
 
-def _canon(value: Any, depth: int, max_depth: int) -> Any:
+_BIG_INT_BITS = 4096
+"""Integers wider than this are hex-encoded (JSON int-to-str conversion is size limited)."""
+
+_CONTAINERS = (Mapping, list, tuple, set, frozenset)
+
+
+def _cycle_error() -> ValueError:
+    return ValueError("tool-once: circular reference detected in tool arguments")
+
+
+def _canon(value: Any, depth: int, max_depth: int, active: set[int] | None = None) -> Any:
     if depth > max_depth:
         raise _depth_error(max_depth)
-    nxt = depth + 1
 
     # Enum first: IntEnum / StrEnum are also int / str.
     if isinstance(value, enum.Enum):
         return {"$enum": [_qualname(value), value.name]}
-    if value is None or isinstance(value, (bool, str, int)):
+    if value is None or isinstance(value, (bool, str)):
         return value
+    if isinstance(value, int):
+        if value.bit_length() > _BIG_INT_BITS:
+            return {"$bigint": format(value, "x")}
+        return int(value)
     if isinstance(value, float):
         return _float(value)
+    if isinstance(value, _CONTAINERS) or (
+        dataclasses.is_dataclass(value) and not isinstance(value, type)
+    ):
+        # Cycle guard: only containers on the current path count, shared refs are fine.
+        if active is None:
+            active = set()
+        ident = id(value)
+        if ident in active:
+            raise _cycle_error()
+        active.add(ident)
+        try:
+            return _canon_container(value, depth, max_depth, active)
+        finally:
+            active.discard(ident)
+    return _canon_scalar(value, depth, max_depth, active)
+
+
+def _canon_container(value: Any, depth: int, max_depth: int, active: set[int]) -> Any:
+    nxt = depth + 1
     if isinstance(value, Mapping):
         if all(isinstance(k, str) for k in value):
-            return {_escape_key(k): _canon(v, nxt, max_depth) for k, v in value.items()}
-        pairs = [[_canon(k, nxt, max_depth), _canon(v, nxt, max_depth)] for k, v in value.items()]
+            return {_escape_key(k): _canon(v, nxt, max_depth, active) for k, v in value.items()}
+        pairs = [
+            [_canon(k, nxt, max_depth, active), _canon(v, nxt, max_depth, active)]
+            for k, v in value.items()
+        ]
         pairs.sort(key=lambda kv: _sort_token(kv[0]))
         return {"$map": pairs}
     if isinstance(value, (list, tuple)):
-        return [_canon(v, nxt, max_depth) for v in value]
+        return [_canon(v, nxt, max_depth, active) for v in value]
     if isinstance(value, (set, frozenset)):
-        items = [_canon(v, nxt, max_depth) for v in value]
+        items = [_canon(v, nxt, max_depth, active) for v in value]
         items.sort(key=_sort_token)
         return {"$set": items}
+    fields = {
+        f.name: _canon(getattr(value, f.name), nxt, max_depth, active)
+        for f in dataclasses.fields(value)
+    }
+    return {"$dataclass": [_qualname(value), fields]}
+
+
+def _canon_scalar(value: Any, depth: int, max_depth: int, active: set[int] | None) -> Any:
+    nxt = depth + 1
     if isinstance(value, dt.datetime):
+        if value.utcoffset() is not None:
+            # Aware datetimes for the same instant are equal in Python: same key.
+            value = value.astimezone(dt.timezone.utc)
         return {"$datetime": value.isoformat()}
     if isinstance(value, dt.date):
         return {"$date": value.isoformat()}
@@ -106,15 +153,9 @@ def _canon(value: Any, depth: int, max_depth: int) -> Any:
         return {"$path": value.as_posix()}
     if isinstance(value, (bytes, bytearray, memoryview)):
         return {"$bytes": base64.b64encode(bytes(value)).decode("ascii")}
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields = {
-            f.name: _canon(getattr(value, f.name), nxt, max_depth)
-            for f in dataclasses.fields(value)
-        }
-        return {"$dataclass": [_qualname(value), fields]}
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
-        return {"$model": [_qualname(value), _canon(dump(), nxt, max_depth)]}
+        return {"$model": [_qualname(value), _canon(dump(), nxt, max_depth, active)]}
     raise TypeError(
         f"tool-once: cannot canonicalize argument of type {_qualname(value)!r}; "
         "pass ignore_args=(...) or a custom key_fn"

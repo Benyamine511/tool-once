@@ -221,11 +221,11 @@ Measured with `python benchmarks/bench_overhead.py` (tool-once 0.1.0, CPython 3.
 
 | Scenario | n | p50 | p99 |
 |---|---:|---:|---:|
-| Plain function call (no guard) | 20,000 | 0.13 µs | 0.17 µs |
-| `MemoryStore`, first call (miss) | 20,000 | 28.46 µs | 46.32 µs |
-| `MemoryStore`, duplicate (hit) | 20,000 | 20.48 µs | 30.65 µs |
-| `SQLiteStore`, first call (miss) | 5,000 | 47.80 µs | 83.80 µs |
-| `SQLiteStore`, duplicate (hit) | 5,000 | 35.84 µs | 50.01 µs |
+| Plain function call (no guard) | 20,000 | 0.13 µs | 0.18 µs |
+| `MemoryStore`, first call (miss) | 20,000 | 34.02 µs | 50.87 µs |
+| `MemoryStore`, duplicate (hit) | 20,000 | 27.95 µs | 41.78 µs |
+| `SQLiteStore`, first call (miss) | 5,000 | 53.45 µs | 85.20 µs |
+| `SQLiteStore`, duplicate (hit) | 5,000 | 40.01 µs | 57.56 µs |
 
 Race test, 100 threads calling the same slow tool (50 ms side effect) at the same instant:
 

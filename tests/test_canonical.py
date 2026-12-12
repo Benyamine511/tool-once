@@ -188,7 +188,7 @@ def test_huge_max_depth_still_raises_value_error() -> None:
 def test_self_referencing_structure_raises_value_error() -> None:
     loop: list[Any] = []
     loop.append(loop)
-    with pytest.raises(ValueError, match="depth"):
+    with pytest.raises(ValueError, match="circular reference"):
         canonicalize(loop)
 
 
