@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tool-once"
+dynamic = ["version"]
+description = "Zero-dependency idempotency guard, duplicate-loop breaker, and deterministic replay for LLM agent tool calls"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Benyamine Mazouni" }]
+keywords = ["llm", "ai-agents", "idempotency", "tool-calling", "mcp", "agents", "deduplication", "replay"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.6", "build>=1.2", "twine>=6.1"]
+
+[project.urls]
+Homepage = "https://github.com/Benyamine511/tool-once"
+Repository = "https://github.com/Benyamine511/tool-once"
+Issues = "https://github.com/Benyamine511/tool-once/issues"
+Changelog = "https://github.com/Benyamine511/tool-once/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/tool_once/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tool_once"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "benchmarks", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PT", "RUF"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"

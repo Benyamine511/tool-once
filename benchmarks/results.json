@@ -1,0 +1,55 @@
+{
+  "tool_once": "0.1.0",
+  "python": "3.12.14",
+  "implementation": "CPython",
+  "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+  "cpu_count": 8,
+  "latency": {
+    "baseline_plain_call": {
+      "n": 20000,
+      "p50_us": 0.13,
+      "p99_us": 0.17,
+      "mean_us": 0.13
+    },
+    "memory_miss": {
+      "n": 20000,
+      "p50_us": 28.46,
+      "p99_us": 46.32,
+      "mean_us": 30.28
+    },
+    "memory_hit": {
+      "n": 20000,
+      "p50_us": 20.48,
+      "p99_us": 30.65,
+      "mean_us": 20.79
+    },
+    "sqlite_miss": {
+      "n": 5000,
+      "p50_us": 47.8,
+      "p99_us": 83.8,
+      "mean_us": 58.82
+    },
+    "sqlite_hit": {
+      "n": 5000,
+      "p50_us": 35.84,
+      "p99_us": 50.01,
+      "mean_us": 38.04
+    }
+  },
+  "race_memory_100_threads": {
+    "threads": 100,
+    "side_effect_executions": 1,
+    "deduplicated_callers": 99,
+    "in_progress_waits": 99,
+    "identical_results": true,
+    "wall_ms": 66.2
+  },
+  "race_sqlite_100_threads": {
+    "threads": 100,
+    "side_effect_executions": 1,
+    "deduplicated_callers": 99,
+    "in_progress_waits": 35,
+    "identical_results": true,
+    "wall_ms": 138.0
+  }
+}
