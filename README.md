@@ -1,18 +1,8 @@
 # tool-once
 
-**Run every side-effecting tool call of your LLM agent exactly once.**
+**Stop your LLM agent from running the same side effect twice: the duplicate call gets the first result back instead of re-running the tool.**
 
-`tool-once` is a zero-dependency Python library that puts an idempotency guard in front of
-agent tools. When an agent retries after a timeout, re-plans after a crash, loops on the same
-step, or fires two identical calls in parallel, the side effect (email, payment, ticket,
-database write) runs **once**; every duplicate gets the first result back.
-
-- **Idempotency guard**: one decorator, sync and `async def`, any framework.
-- **Strictly-once under concurrency**: identical in-flight calls wait for the first one instead of running in parallel.
-- **Duplicate-loop breaker**: stop an agent that repeats the exact same call N times.
-- **Deterministic CI replay**: record a real agent run to a JSON cassette, replay it in CI without touching any real system.
-- **Stores**: in-memory (thread-safe, TTL, LRU), SQLite (WAL, cross-process, crash recovery), JSON cassette.
-- **Zero runtime dependencies**, Python 3.10+, fully typed (`py.typed`, `mypy --strict` clean), Apache-2.0.
+An agent times out and retries, restarts after a crash and re-plans, loops on the same step, or fires two identical calls in parallel. Each time, the email, payment, ticket or database write can happen again. `tool-once` puts an idempotency guard in front of your tools: identical calls (same session, tool and arguments) run the side effect once, and every duplicate receives the stored result.
 
 ```bash
 pip install tool-once
@@ -39,6 +29,17 @@ assert first == again == {"status": "sent", "message_id": 1}
 assert len(sent) == 1  # the email went out once
 print(send_email.stats())  # ToolStats(executed=1, replayed=1, ...)
 ```
+
+- **One decorator** for sync and `async def` tools, any framework; `IdempotencyGuard` wraps dynamic handlers (MCP, OpenAI, Anthropic, Pydantic AI).
+- **Concurrent duplicates wait** for the call already running instead of running in parallel.
+- **Duplicate-loop breaker**: `max_duplicates=N` raises `DuplicateLoopError` when an agent repeats the same call.
+- **Persistent dedup** across restarts and workers with `SQLiteStore`; record a run to a JSON cassette and replay it in CI without real systems.
+- **Stores**: in-memory (thread-safe, TTL, LRU), SQLite (WAL, cross-process, crash recovery), JSON cassette.
+- **Zero runtime dependencies**, Python 3.10+, fully typed, Apache-2.0.
+
+Limits: dedup depends on the key (session, tool, arguments, unless you set `key_fn`) and on how long results are kept (`ttl`, LRU eviction in `MemoryStore`). A tool that crashed after its side effect but before returning can run again after `in_progress_ttl`. It is an idempotency guard, not a distributed transaction.
+
+## How the key is computed
 
 The key is a SHA-256 of the session id, the tool name and the **canonicalized** arguments:
 positional and keyword spellings, dict key order and set order do not matter. Supported argument
@@ -82,7 +83,7 @@ async def charge_card(customer_id: str, amount_cents: int) -> dict:
 
 
 async def main() -> None:
-    # 20 identical calls fired at once: the payment API is called exactly once.
+    # 20 identical calls fired at once: the payment API is called once.
     results = await asyncio.gather(*(charge_card("cus_1", 4200) for _ in range(20)))
     assert all(r == results[0] for r in results)
     print(charge_card.stats())  # executed=1, replayed=19
